@@ -1,0 +1,22 @@
+reactions
+{
+    un-named-reaction-0
+    {
+        type            reversibleArrhenius;
+        reaction        "CH4 + H2O = CO + 3H2";
+        A               1.656000e+08;
+        beta            2;
+        Ta              28819.7252;
+    }
+    un-named-reaction-1
+    {
+        type            reversibleArrhenius;
+        reaction        "CO + H2O = CO2 + H2";
+        A               1.182000e+03;
+        beta            2;
+        Ta              12410.32679;
+    }
+}
+Tlow            200;
+Thigh           3500;
+

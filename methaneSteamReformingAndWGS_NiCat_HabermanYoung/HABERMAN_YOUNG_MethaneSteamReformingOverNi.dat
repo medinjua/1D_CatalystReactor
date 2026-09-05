@@ -1,0 +1,41 @@
+! Experimental and numerical investigations on structured catalysts for
+! methane steam reforming intensification
+! V. Palma et al., J. Cleaner Production 111, 217-230, 2016
+! Experimental conditions: 
+! Pres: 101325 Pa
+! Default units in reactions: Ea [J/mol], k = A*T^b 
+! (pre-exponential factor), with A [mol-m3-s-K], T [K]
+! The pre-exponential factor k can be read from Eq. 12 and 13 for both the MSR and WSG reactions
+! k1 and k2 are in mol * Pa^(-2)/(m3 * s)
+! Unit transformation by: k1*[kmol * Pa^(-2)/(m3 * s)] = Ap_1/1000
+! For the concentration units, consider the following:
+! rr = A * T^b * e^(-Ea/(RT)) [R]^(react-order) = Ap * ( 1/(Ru*T) )^(-react-order) e^(-Ea/(RT)) P_R^(react-order)
+! Since P_R has exponent (react-order), Ap should cancel this exponent
+! Also, clearly, b is equivalent to react-order
+! # E.g., in r1, 
+! # r1 = k1 * ( pCH4*pH2O - pH2^3*pCO/K1 )
+! # the order is 2
+! # Then, kci is equivalent to ki * (1/R)^(-order of the reaction), or
+! # kci = ki * R^(order of the reaction)
+! This means that the law in concentration units is 
+! rri = (ki*) * R^(2) * T^(2) * exp(-Ea/(Ru*T)
+! with R being the universal gas constant in [m3*Pa/(K kmol)]
+! Take R = 8314.46261815324 m3*Pa/(K*kmol)
+!
+! NOTE: CHANGE THE UNITS IN THE CTI FILE
+! units(length='m', time='s', quantity='kmol', act_energy='cal/mol')
+
+
+ELEMENTS
+O  H  C
+END
+SPECIES
+H2     H2O     CH4     CO     CO2
+END
+!THERMO
+! Use in default file
+!END
+REACTIONS
+CH4+H2O=CO+3H2                         1.656E+08    2.000   57273.901
+CO+H2O=CO2+H2                          1.182E+03    2.000   24663.241
+END
