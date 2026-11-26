@@ -425,7 +425,7 @@ def convection_coefficient( kfluid, ksolid, epsilon, rhofluid, rhosolid, cpfluid
     return Utransfer
 
 
-def sparseMatrixPoissonPressure(rhof, dudx_pred, dudx_corr, deltat, deltax, p_bc_dirichtlet):
+def sparseMatrixPoissonPressure(conservative, eps, epsf, ufnew, rhonew, rhoold, rhofold, dudx_pred, dudx_corr, deltat, deltax, p_bc_dirichtlet):
     """
     Constructs a tri-diagonal sparse matrix based on density face-interpolation.
     Likely used for the Pressure-Poisson equation or Continuity discretization.
@@ -434,25 +434,55 @@ def sparseMatrixPoissonPressure(rhof, dudx_pred, dudx_corr, deltat, deltax, p_bc
     # Define Diagonals
     # Lower and upper diagonal have dimension Ncells - 1 = Nfaces - 2
     # Main diagonal has dimension Ncells = Nfaces - 1
-    off_diag_lo = np.zeros(len(rhof)-2)
-    off_diag_up = np.zeros(len(rhof)-2)
-    main_diag   = np.zeros(len(rhof)-1)
+    off_diag_lo = np.zeros(len(rhofold)-2)
+    off_diag_up = np.zeros(len(rhofold)-2)
+    main_diag   = np.zeros(len(rhofold)-1)
+    rhs         = np.zeros(len(rhofold)-1)
     
-    # Loop through cells (omit first and last cell first)
-    for j in range(1, len(main_diag)-1):
-        # Face i is west face of cell j
-        i = j
-        main_diag[j]     = (-1.0)/rhof[i+1] + (-1.0)/rhof[i]
-        off_diag_lo[j-1] = 1.0/rhof[i]
-        off_diag_up[j]   = 1.0/rhof[i+1]
+    if( conservative ):
+        # Loop through cells (omit first and last cell first)
+        for j in range(1, len(main_diag)-1):
+            # Face i is west face of cell j
+            i = j
+            main_diag[j]     = (-1.0)*epsf[i+1]/(deltax**2.0) - 1.0*epsf[i]/(deltax**2.0)
+            off_diag_lo[j-1] = 1.0*epsf[i]/(deltax**2.0)
+            off_diag_up[j]   = 1.0*epsf[i+1]/(deltax**2.0)
 
-    # Set boundary values
-    # First cell with inlet boundary (Zero Neumann BC for pressure)
-    main_diag[0]   = (-1.0)/rhof[1]
-    off_diag_up[0] = 1.0/rhof[1]
-    # Last cell with outlet boundary (Dirichlet BC for pressure)
-    main_diag[-1]  = (-2.0)/rhof[-1] + (-1.0)/rhof[-2]
-    off_diag_lo[-1]= 1.0/rhof[-2]
+        # Set boundary values
+        # First cell with inlet boundary (Zero Neumann BC for pressure)
+        main_diag[0]   = -1.0/(deltax**2.0)
+        off_diag_up[0] = 1.0/(deltax**2.0)
+        # Last cell with outlet boundary (Dirichlet BC for pressure)
+        main_diag[-1]  = (-2.0)/(deltax**2.0) - 1.0/(deltax**2.0)
+        off_diag_lo[-1]= 1.0/(deltax**2.0)
+
+        # Set RHS
+        rhs        = ( rhonew - rhoold )/deltat/deltat*eps + ( epsf[1:]*rhofold[1:]*ufnew[1:] - epsf[0:-1]*rhofold[0:-1]*ufnew[0:-1] )/deltax/deltat
+        # Add BCs to the RHS
+        rhs[-1]   -= (2.0)*p_bc_dirichtlet/(deltax**2.0)   # Outlet Dirichlet BC
+        rhs[0]    += 0.0/deltax                            # Inlet Zero Neumann BC
+    else:
+        # Loop through cells (omit first and last cell first)
+        for j in range(1, len(main_diag)-1):
+            # Face i is west face of cell j
+            i = j
+            main_diag[j]     = (-1.0)/rhofold[i+1] + (-1.0)/rhofold[i]
+            off_diag_lo[j-1] = 1.0/rhofold[i]
+            off_diag_up[j]   = 1.0/rhofold[i+1]
+
+        # Set boundary values
+        # First cell with inlet boundary (Zero Neumann BC for pressure)
+        main_diag[0]   = (-1.0)/rhofold[1]
+        off_diag_up[0] = 1.0/rhofold[1]
+        # Last cell with outlet boundary (Dirichlet BC for pressure)
+        main_diag[-1]  = (-2.0)/rhofold[-1] + (-1.0)/rhofold[-2]
+        off_diag_lo[-1]= 1.0/rhofold[-2]
+
+        # Set RHS
+        rhs        = (deltax**2.0) * ( dudx_pred - dudx_corr )/deltat
+        # Add BCs to the RHS
+        rhs[-1]   -= (2.0)*p_bc_dirichtlet/rhofold[-1]   # Outlet Dirichlet BC
+        rhs[0]    += 0.0/deltax                          # Inlet Zero Neumann BC
 
     diagonals = [off_diag_lo, main_diag, off_diag_up]
     offsets = [-1, 0, 1]
@@ -460,16 +490,10 @@ def sparseMatrixPoissonPressure(rhof, dudx_pred, dudx_corr, deltat, deltax, p_bc
     # Return Compressed Sparse Column format
     sparse_matrix = diags(diagonals, offsets)
 
-    # Set RHS
-    rhs        = (deltax**2.0) * ( dudx_pred - dudx_corr )/deltat
-    # Add BCs to the RHS
-    rhs[-1]   -= (2.0)*p_bc_dirichtlet/rhof[-1]   # Outlet Dirichlet BC
-    rhs[0]    += 0.0/rhof[0]                      # Inlet Zero Neumann BC
-
     return sparse_matrix.tocsc(), rhs
 
 
-def sparseMatrixMomentum(rhofuf, rhocn, muvisc, Kperm, ucn, deltat, deltax, xc, xstartr, xendr, ubc_lo):
+def sparseMatrixMomentum(conservative, eps, epsf, rhofuf, rhocn, muvisc, Kperm, ucn, deltat, deltax, xc, xstartr, xendr, ubc_lo):
     """
     Constructs a tri-diagonal sparse matrix based on advective and diffusive momentum fluxes.
     """
@@ -483,63 +507,228 @@ def sparseMatrixMomentum(rhofuf, rhocn, muvisc, Kperm, ucn, deltat, deltax, xc, 
     lhs_known   = np.zeros(len(ucn))
 
     # Set default lhs (or rhs, known)
-    lhs_known   = (-1.0)*rhocn*ucn/deltat
+    if( conservative ):
+        lhs_known   = (-1.0)*rhocn*ucn/deltat*eps
+    else:
+        lhs_known   = (-1.0)*rhocn*ucn/deltat
     
     # Loop through cells (omit first and last cell first)
-    for j in range(1, len(main_diag)-1):
-        # Face i is west face of cell j
-        i = j
+    if( conservative ):
+        for j in range(1, len(main_diag)-1):
+            # Face i is west face of cell j
+            i = j
         
-        # First add time-derivative term
-        main_diag[j]       += (-1.0)*rhocn[j]/deltat
+            # First add time-derivative term
+            main_diag[j]       += (-1.0)*rhocn[j]/deltat*eps[j]
         
-        # Now add diffusion terms
-        main_diag[j]       += (-2.0)*muvisc/deltax**2.0
-        off_diag_lo[j-1]   += muvisc/deltax**2.0
-        off_diag_up[j]     += muvisc/deltax**2.0
+            # Now add diffusion terms
+            main_diag[j]       += (-4.0/3.0)*muvisc*epsf[i+1]/deltax**2.0 - 4.0/3.0*muvisc*epsf[i]/deltax**2.0
+            off_diag_lo[j-1]   += 4.0/3.0*muvisc*epsf[i]/deltax**2.0
+            off_diag_up[j]     += 4.0/3.0*muvisc*epsf[i+1]/deltax**2.0
         
-        # Now add advection terms
-        if( rhofuf[i+1] > 0.0 ):
-            main_diag[j]     += (-1.0)*rhocn[j]*ucn[j]/deltax
-        elif( rhofuf[i+1] < 0.0 ):
-            off_diag_up[j]   += (-1.0)*rhocn[j]*ucn[j]/deltax
+            # Now add advection terms
+            if( rhofuf[i+1] > 0.0 ):
+                main_diag[j]     += (-1.0)*rhofuf[i+1]*epsf[i+1]/deltax
+            elif( rhofuf[i+1] < 0.0 ):
+                off_diag_up[j]   += (-1.0)*rhofuf[i+1]*epsf[i+1]/deltax
 
-        if( rhofuf[i] > 0.0 ):
-            off_diag_lo[j-1] += rhocn[j]*ucn[j]/deltax
-        elif( rhofuf[i] < 0.0 ):
-            main_diag[j]     += rhocn[j]*ucn[j]/deltax
+            if( rhofuf[i] > 0.0 ):
+                off_diag_lo[j-1] += rhofuf[i]*epsf[i]/deltax
+            elif( rhofuf[i] < 0.0 ):
+                main_diag[j]     += rhofuf[i]*epsf[i]/deltax
 
-        # Now add Darcy term, if applicable
-        if( xc[j] >= xstartr and xc[j] <= xendr ):
-            main_diag[j]   += (-1.0)*muvisc/Kperm
+            # Now add Darcy term, if applicable
+            if( xc[j] >= xstartr and xc[j] <= xendr ):
+                main_diag[j]   += (-1.0)*muvisc/Kperm*eps[j]**2.0
+    else:
+        for j in range(1, len(main_diag)-1):
+            # Face i is west face of cell j
+            i = j
+        
+            # First add time-derivative term
+            main_diag[j]       += (-1.0)*rhocn[j]/deltat
+        
+            # Now add diffusion terms
+            main_diag[j]       += 4.0/3.0*(-2.0)*muvisc/deltax**2.0
+            off_diag_lo[j-1]   += 4.0/3.0*muvisc/deltax**2.0
+            off_diag_up[j]     += 4.0/3.0*muvisc/deltax**2.0
+        
+            # Now add advection terms
+            if( rhofuf[i+1] > 0.0 ):
+                main_diag[j]     += (-1.0)*rhocn[j]*ucn[j]/deltax
+            elif( rhofuf[i+1] < 0.0 ):
+                off_diag_up[j]   += (-1.0)*rhocn[j]*ucn[j]/deltax
+
+            if( rhofuf[i] > 0.0 ):
+                off_diag_lo[j-1] += rhocn[j]*ucn[j]/deltax
+            elif( rhofuf[i] < 0.0 ):
+                main_diag[j]     += rhocn[j]*ucn[j]/deltax
+
+            # Now add Darcy term, if applicable
+            if( xc[j] >= xstartr and xc[j] <= xendr ):
+                main_diag[j]   += (-1.0)*muvisc/Kperm*eps[j]
 
     # Set boundary values
     # First cell with inlet boundary (Dirichlet BC for velocity)
     # First add time-derivative term
     main_diag[0]  += (-1.0)*rhocn[0]/deltat
     # Now add diffusion term
-    main_diag[0]  += (-1.0)*muvisc/deltax*(1.0/deltax) - muvisc/deltax*(1.0/(deltax/2.0))
-    off_diag_up[0]+= muvisc/deltax*(1.0/deltax)
-    lhs_known[0]  += (-1.0)*muvisc/deltax*(1.0/(deltax/2.0))*ubc_lo
+    main_diag[0]  += (-1.0)*4.0/3.0*muvisc/deltax*(1.0/deltax) - 4.0/3.0*muvisc/deltax*(1.0/(deltax/2.0))
+    off_diag_up[0]+= 4.0/3.0*muvisc/deltax*(1.0/deltax)
+    lhs_known[0]  += (-1.0)*4.0/3.0*muvisc/deltax*(1.0/(deltax/2.0))*ubc_lo
     # Now add advection term
-    if( rhofuf[1] > 0.0 ):
-        main_diag[0]     += (-1.0)*rhocn[0]*ucn[0]/deltax
-    elif( rhofuf[1] < 0.0 ):
-        off_diag_up[0]   += (-1.0)*rhocn[0]*ucn[0]/deltax
-    lhs_known[0]  += (-1.0)*rhocn[0]*ucn[0]*ubc_lo/deltax
+    if(conservative):
+        if( rhofuf[1] > 0.0 ):
+            main_diag[0]     += (-1.0)*rhofuf[1]/deltax
+        elif( rhofuf[1] < 0.0 ):
+            off_diag_up[0]   += (-1.0)*rhofuf[1]/deltax
+        lhs_known[0]  += (-1.0)*rhofuf[0]*ubc_lo/deltax
+    else:
+        if( rhofuf[1] > 0.0 ):
+            main_diag[0]     += (-1.0)*rhocn[0]*ucn[0]/deltax
+        elif( rhofuf[1] < 0.0 ):
+            off_diag_up[0]   += (-1.0)*rhocn[0]*ucn[0]/deltax
+        lhs_known[0]  += (-1.0)*rhocn[0]*ucn[0]*ubc_lo/deltax
 
     # Last cell with outlet boundary (Zero Neumann BC for velocity)
     # First add time-derivative term
     main_diag[-1]  += (-1.0)*rhocn[-1]/deltat
     # Now add diffusion term
-    main_diag[-1]  += (-1.0)*muvisc/deltax*(1.0/deltax)
-    off_diag_lo[-1]+= muvisc/deltax*(1.0/deltax)
+    main_diag[-1]  += (-1.0)*4.0/3.0*muvisc/deltax*(1.0/deltax)
+    off_diag_lo[-1]+= 4.0/3.0*muvisc/deltax*(1.0/deltax)
     # Now add advection term
-    main_diag[-1]  += (-1.0)*rhocn[-1]*ucn[-1]/deltax
-    if( rhofuf[-2] > 0.0 ):
-        off_diag_lo[-1]  += rhocn[-1]*ucn[-1]/deltax
-    elif( rhofuf[-2] < 0.0 ):
-        main_diag[-1]    += rhocn[-1]*ucn[-1]/deltax
+    if(conservative):
+        main_diag[-1]  += (-1.0)*rhofuf[-1]/deltax
+        if( rhofuf[-2] > 0.0 ):
+            off_diag_lo[-1]  += rhofuf[-2]/deltax
+        elif( rhofuf[-2] < 0.0 ):
+            main_diag[-1]    += rhofuf[-2]/deltax
+    else:
+        main_diag[-1]  += (-1.0)*rhocn[-1]*ucn[-1]/deltax
+        if( rhofuf[-2] > 0.0 ):
+            off_diag_lo[-1]  += rhocn[-1]*ucn[-1]/deltax
+        elif( rhofuf[-2] < 0.0 ):
+            main_diag[-1]    += rhocn[-1]*ucn[-1]/deltax
+
+    diagonals = [off_diag_lo, main_diag, off_diag_up]
+    offsets = [-1, 0, 1]
+
+    # Return Compressed Sparse Column format
+    sparse_matrix = diags(diagonals, offsets)
+
+    return sparse_matrix.tocsc(), lhs_known
+
+
+def sparseMatrixSpecies( conservative, eps, epsf, rhofuf, rhof, rhocn, ucn, Yscn, RRscn, Dm, Yf, Vcdiff, deltat, deltax, xc, Ysbc_lo):
+    """
+    Constructs a tri-diagonal sparse matrix based on advective and diffusive momentum fluxes.
+    """
+
+    # Define Diagonals
+    # Lower and upper diagonal have dimension Ncells - 1 = Nfaces - 2
+    # Main diagonal has dimension Ncells = Nfaces - 1
+    off_diag_lo = np.zeros(len(Yscn)-1)
+    off_diag_up = np.zeros(len(Yscn)-1)
+    main_diag   = np.zeros(len(Yscn))
+    lhs_known   = np.zeros(len(Yscn))
+
+    # Set default lhs (or rhs, known)
+    if( conservative ):
+        div_vdiffc  = (1.0/deltax) * ( epsf[1:] * rhof[1:] * Yf[1:] * Vcdiff[1:] - epsf[:-1] * rhof[:-1] * Yf[:-1] * Vcdiff[:-1] )
+        lhs_known   = (-1.0)*rhocn*Yscn/deltat*eps - RRscn + div_vdiffc
+    else:
+        div_vdiffc  = (1.0/deltax) * ( rhof[1:] * Yf[1:] * Vcdiff[1:] - rhof[:-1] * Yf[:-1] * Vcdiff[:-1] )
+        lhs_known   = (-1.0)*rhocn*Yscn/deltat - RRscn/eps + div_vdiffc
+    
+    # Loop through cells (omit first and last cell first)
+    if( conservative ):
+        for j in range(1, len(main_diag)-1):
+            # Face i is west face of cell j
+            i = j
+        
+            # First add time-derivative term
+            main_diag[j]       += (-1.0)*rhocn[j]/deltat*eps[j]
+        
+            # Now add diffusion terms
+            main_diag[j]       += (-1.0)*epsf[i+1]*Dm*rhof[i+1]/deltax**2.0 - epsf[i]*Dm*rhof[i]/deltax**2.0
+            off_diag_lo[j-1]   += epsf[i]*Dm*rhof[i]/deltax**2.0
+            off_diag_up[j]     += epsf[i+1]*Dm*rhof[i+1]/deltax**2.0
+        
+            # Now add advection terms
+            if( rhofuf[i+1] > 0.0 ):
+                main_diag[j]     += (-1.0)*rhofuf[i+1]*epsf[i+1]/deltax
+            elif( rhofuf[i+1] < 0.0 ):
+                off_diag_up[j]   += (-1.0)*rhofuf[i+1]*epsf[i+1]/deltax
+
+            if( rhofuf[i] > 0.0 ):
+                off_diag_lo[j-1] += rhofuf[i]*epsf[i]/deltax
+            elif( rhofuf[i] < 0.0 ):
+                main_diag[j]     += rhofuf[i]*epsf[i]/deltax
+    else:
+        for j in range(1, len(main_diag)-1):
+            # Face i is west face of cell j
+            i = j
+        
+            # First add time-derivative term
+            main_diag[j]       += (-1.0)*rhocn[j]/deltat
+        
+            # Now add diffusion terms
+            main_diag[j]       += (-1.0)*Dm*rhof[i+1]/deltax**2.0 - Dm*rhof[i]/deltax**2.0
+            off_diag_lo[j-1]   += Dm*rhof[i]/deltax**2.0
+            off_diag_up[j]     += Dm*rhof[i+1]/deltax**2.0
+        
+            # Now add advection terms
+            if( rhofuf[i+1] > 0.0 ):
+                main_diag[j]     += (-1.0)*rhocn[j]*ucn[j]/deltax
+            elif( rhofuf[i+1] < 0.0 ):
+                off_diag_up[j]   += (-1.0)*rhocn[j]*ucn[j]/deltax
+
+            if( rhofuf[i] > 0.0 ):
+                off_diag_lo[j-1] += rhocn[j]*ucn[j]/deltax
+            elif( rhofuf[i] < 0.0 ):
+                main_diag[j]     += rhocn[j]*ucn[j]/deltax
+
+    # Set boundary values
+    # First cell with inlet boundary (Dirichlet BC for velocity)
+    # First add time-derivative term
+    main_diag[0]  += (-1.0)*rhocn[0]/deltat
+    # Now add diffusion term
+    main_diag[0]  += (-1.0)*Dm*rhof[1]/deltax*(1.0/deltax) - Dm*rhof[0]/deltax*(1.0/(deltax/2.0))
+    off_diag_up[0]+= Dm*rhof[1]/deltax*(1.0/deltax)
+    lhs_known[0]  += (-1.0)*Dm*rhof[0]/deltax*(1.0/(deltax/2.0))*Ysbc_lo
+    # Now add advection term
+    if( conservative ):
+        if( rhofuf[1] > 0.0 ):
+            main_diag[0]     += (-1.0)*rhofuf[1]/deltax
+        elif( rhofuf[1] < 0.0 ):
+            off_diag_up[0]   += (-1.0)*rhofuf[1]/deltax
+        lhs_known[0]  += (-1.0)*rhofuf[0]*Ysbc_lo/deltax
+    else:
+        if( rhofuf[1] > 0.0 ):
+            main_diag[0]     += (-1.0)*rhocn[0]*ucn[0]/deltax
+        elif( rhofuf[1] < 0.0 ):
+            off_diag_up[0]   += (-1.0)*rhocn[0]*ucn[0]/deltax
+        lhs_known[0]  += (-1.0)*rhocn[0]*ucn[0]*Ysbc_lo/deltax
+
+    # Last cell with outlet boundary (Zero Neumann BC for velocity)
+    # First add time-derivative term
+    main_diag[-1]  += (-1.0)*rhocn[-1]/deltat
+    # Now add diffusion term
+    main_diag[-1]  += (-1.0)*Dm*rhof[-2]/deltax*(1.0/deltax)
+    off_diag_lo[-1]+= Dm*rhof[-2]/deltax*(1.0/deltax)
+    # Now add advection term
+    if( conservative ):
+        main_diag[-1]  += (-1.0)*rhofuf[-1]/deltax
+        if( rhofuf[-2] > 0.0 ):
+            off_diag_lo[-1]  += rhofuf[-2]/deltax
+        elif( rhofuf[-2] < 0.0 ):
+            main_diag[-1]    += rhofuf[-2]/deltax
+    else:
+        main_diag[-1]  += (-1.0)*rhocn[-1]*ucn[-1]/deltax
+        if( rhofuf[-2] > 0.0 ):
+            off_diag_lo[-1]  += rhocn[-1]*ucn[-1]/deltax
+        elif( rhofuf[-2] < 0.0 ):
+            main_diag[-1]    += rhocn[-1]*ucn[-1]/deltax
 
     diagonals = [off_diag_lo, main_diag, off_diag_up]
     offsets = [-1, 0, 1]
@@ -573,15 +762,31 @@ def output_file(out_dir, t_current, position, ufield, pfield, Tfield, Yfields, s
 # 1. Constants and Parameters
 # =============================================================================
 # --- Output parameters
-output_directory = './Unsteady1DSolverSR/modPermeableFF/'
+output_directory = './Unsteady1DSolverSR/PalmaUL/'
 n_outputs    = 50                       # Number of snapshots to generate
 t_end        = 100.0                     # End time [s]
-cfl_factor   = 0.01
+cfl_factor   = 0.02
 N            = 100                   # Number of Control Volumes (Real Cells)
-mod_kinetics = True
+mod_kinetics = False
 
-sw_porous    = True
-unityLewis   = False
+sw_porous    = 'Palma'    # case RP: porous cylindrical, RI: impermeable cylindrical, Palma
+unityLewis   = True
+disc_cons_comp = False  # False: low Mach number formulation (non-conservative discrete formulation for species); True: compressible formulation (conservative discrete formulation)
+
+# --- Solid Phase Properties (Catalyst/Support) ---
+#rho_solid = 3160.0                   # Density of solid matrix (SiC) [kg/m^3]
+#cp_solid = 1937.05                   # Heat capacity of solid (SiC) [J/(kg*K)]
+#lambda_solid = 350.0                 # Thermal conductivity of solid (SiC) [W/(m*K)]
+
+# --- Operating Conditions ---
+T_inlet = 1073.15         # Feed Temperature [K]
+#T_wall  = 1073.15         # Fixed Wall Temperature [K] (Boundary Condition for Energy Eq)
+P_0     = 101325.0        # Reference Thermodynamic Pressure [Pa] (1 atm)
+
+# Reactor flow in Gas hourly space velocity (GHSV)
+# GHSV = Volumetric Flow / Reactor Volume
+GHSV        = 250                       # [h^-1]
+feed_comp   = 'CH4:0.25, H2O:0.75'      # Methane/Steam mixture
 
 # --- Physical Constants ---
 R_u = ct.gas_constant  # Universal Gas Constant [J/(mol*K)]
@@ -594,6 +799,7 @@ epsilon_cat = 0.48                      # Catalyst porosity
 D           = 0.02                      # Reactor Diameter [m]
 Nchannels   = 37                        # Number of micro-channels
 Lc          = 0.0015                    # Characteristic Channel Height [m]
+w_width     = 0.000625                  # m; channel wall thickness
 Dh          = Lc                        # Hydraulic Diameter [m] (Approximation for square/flat channels)
 Smatrix     = 0.0077899124339744        # total catalyst surface area (see Excel file)
 # Hydraulic diameter estimation for fixed-bed reactor: Dh = 4*(cross-sectional area)/(wet-perimeter) = 4*(wet-volume)/(wet-area)
@@ -604,37 +810,17 @@ Smatrix     = 0.0077899124339744        # total catalyst surface area (see Excel
 #Dpore_cat    = 4.0 * epsilon_cat / ( 4.0/D + (1.0 - epsilon_cat) * Smatrix / ( np.pi*(D**2.0/4.0)*L ) )
 Dpore_cat     = 17.4E-6   # See Palma et al
 
-# Reactor flow in Gas hourly space velocity (GHSV)
-# GHSV = Volumetric Flow / Reactor Volume
-GHSV        = 250                       # [h^-1]
-feed_comp   = 'CH4:0.25, H2O:0.75'      # Methane/Steam mixture
-
 # Geometric Calculations
 Vreactor    = (np.pi/4) * D**2 * L      # Total Reactor Volume (Cylinder) [m^3]
+Vmonolith   = (np.pi/4) * D**2 * L      # Total Reactor Volume (Cylinder) [m^3]
+if( sw_porous == 'Palma' ):
+    Vreactor = L*( (3.0*Lc+4.0*w_width)*(7.0*Lc+8.0*w_width) + 2.0*( (Lc+w_width)*(5.0*Lc+6.0*w_width) + (Lc+w_width)*(3.0*Lc+4.0*w_width) ) )
 Vchannels   = Lc**2 * L * Nchannels     # Total Volume of Fluid Channels [m^3]
 Vcat        = (Vreactor - Nchannels*Lc*Lc*L)*(1.0 - epsilon_cat) # Catalyst volume
-epsilon     = 0.0
-eps_rr      = 0.0
-if( not sw_porous ):
-    epsilon     = Vchannels / Vreactor      # Porosity (Void Fraction) [-]
-    eps_rr      = epsilon                    # Effective volume and porosity for RR
-else:
-    epsilon     = (Vchannels + (Vreactor - Nchannels*Lc*Lc*L)*epsilon_cat) / Vreactor      # Porosity (Void Fraction) [-]
-    eps_rr      = (Vreactor - Nchannels*Lc*Lc*L)*epsilon_cat/ Vreactor                    # Effective volume and porosity for RR
 
-K           = ( 1.0/(29.039/(Vchannels / Vreactor)) )*(D**2)     # Permeability of the total reactor considering only free fluid in square channels
-K_channels  = ( 1.0/(29.039/(Vchannels / Vreactor)) )*(Dh**2)    # Permeability of the free fluid square channels only
+K           = ( 1.0/(29.039/(Vchannels / Vmonolith)) )*(D**2)     # Permeability of the total reactor considering only free fluid in square channels
+K_channels  = ( 1.0/(29.039/(Vchannels / Vmonolith)) )*(Dh**2)    # Permeability of the free fluid square channels only
 K_porous    = 1.0E-12                                            # Permeability of the porous medium
-
-# --- Solid Phase Properties (Catalyst/Support) ---
-rho_solid = 3160.0                   # Density of solid matrix (SiC) [kg/m^3]
-cp_solid = 1937.05                   # Heat capacity of solid (SiC) [J/(kg*K)]
-lambda_solid = 350.0                 # Thermal conductivity of solid (SiC) [W/(m*K)]
-
-# --- Operating Conditions ---
-T_inlet = 1073.15         # Feed Temperature [K]
-T_wall  = 1073.15         # Fixed Wall Temperature [K] (Boundary Condition for Energy Eq)
-P_0     = 101325.0        # Reference Thermodynamic Pressure [Pa] (1 atm)
 
 # --- Thermochemistry (Cantera) ---
 try:
@@ -679,6 +865,33 @@ x_c = np.linspace(dx/2, xend_reactor-dx/2, N)
 # x_c[N]:   Last face and outlet (x = L)
 x_f = np.linspace(0, xend_reactor, N+1)
 
+# Porosity
+epsilon         = np.ones(N)
+epsilon_f       = np.ones(N+1)
+eps_rr          = 0.0
+epsilon_scalar  = 0.0
+if( sw_porous == 'RI' ):
+    epsilon_scalar = Vchannels / Vreactor     # Porosity (Void Fraction) [-]
+    eps_rr         = epsilon_scalar           # Effective volume and porosity for RR    
+    for j in range(0, N):
+        if ( x_c[j] >= xstart_reactor and x_c[j] <= L + xstart_reactor ):
+            epsilon[j] = Vchannels / Vreactor     # Porosity (Void Fraction) [-]
+    for i in range(0, N+1):
+        if ( x_f[i] >= xstart_reactor and x_f[i] <= L + xstart_reactor ):
+            epsilon_f[i] = Vchannels / Vreactor     # Porosity (Void Fraction) [-]
+elif( sw_porous == 'RP' or sw_porous =='Palma' ):
+    epsilon_scalar = (Vchannels + (Vreactor - Nchannels*Lc*Lc*L)*epsilon_cat) / Vmonolith      # Porosity (Void Fraction) [-]
+    eps_rr         = (Vreactor - Nchannels*Lc*Lc*L)*epsilon_cat/ Vmonolith                    # Effective volume and porosity for RR
+    for j in range(0, N):
+        if ( x_c[j] >= xstart_reactor and x_c[j] <= L + xstart_reactor ):
+            epsilon[j] = (Vchannels + (Vreactor - Nchannels*Lc*Lc*L)*epsilon_cat) / Vmonolith      # Porosity (Void Fraction) [-]
+    for i in range(0, N+1):
+        if ( x_f[i] >= xstart_reactor and x_f[i] <= L + xstart_reactor ):
+            epsilon_f[i] = (Vchannels + (Vreactor - Nchannels*Lc*Lc*L)*epsilon_cat) / Vmonolith      # Porosity (Void Fraction) [-]
+else:
+    print("ERROR: Please select RI, RP, Palma as case identifier for switch porous_reactions_sw")
+    exit(0)
+
 print(f"Grid Summary: {N} Cells. dx = {dx}m.")
 print(f"Centers x_c range: {x_c[0]} to {x_c[-1]}")
 print(f"Faces x_f range: {x_f[0]} to {x_f[-1]}")
@@ -692,7 +905,7 @@ t_outputs   = np.linspace( t_end/n_outputs, t_end, n_outputs )
 # --- Calculate Inlet Velocity from GHSV ---
 QFR         = (GHSV/3600.0)*Vcat    # Volumetric flow rate [m^3/s]
 u_inlet     = QFR/((np.pi/4) * D**2)    # Superficial velocity [m/s] (Velocity as if empty)
-p_outlet    = 0.0                       # Hydrodynamic Gauge Pressure at outlet [Pa]
+p_outlet    = P_0                       # Hydrodynamic Gauge Pressure at outlet [Pa]
 
 # --- Initialize Cantera States ---
 # 1. Feed State (Inlet Conditions)
@@ -712,7 +925,7 @@ else:
     Dmass   = np.ones_like(Y_inlet)*lambda_f/(rho_inlet*cp_f)
 
 # Recalculation of permeability (for porous cases)
-if( sw_porous ):
+if( sw_porous == 'RP' or sw_porous =='Palma' ):
     Kdimless_channels = K_channels/(Dh**2.0)
     Kdimless_porous   = K_porous/(Dpore_cat**2.0)
     Kdimless_net      = 1.0/(1.0/Kdimless_channels + 1.0/Kdimless_porous)   # Permeability is similar to a resistance, and this is a parallel circuit
@@ -721,10 +934,11 @@ print("Permeability (m2): ", K)
 
 # --- Allocate Arrays (Size N+2) ---
 T           = np.zeros(N)             # Temperature [K]
-p           = np.zeros(N)             # Pressure perturbation [Pa]
+p           = np.ones(N)*p_outlet     # Pressure perturbation [Pa]
 rho         = np.zeros(N)             # Density [kg/m^3] (at cell centers)
 rho_f       = np.zeros(N+1)           # Density [kg/m^3] (at cell faces)
-Y           = np.zeros((N, n_species))# Mass Fractions [-]
+Y           = np.zeros((N, n_species))   # Mass Fractions [-]
+Y_f         = np.zeros((n_species, N+1)) # Mass Fractions (at cell faces) [-]
 u_c         = np.zeros(N)             # Velocity [m/s] (at cell centers)
 u_f         = np.zeros(N+1)           # Velocity [m/s] (at cell faces)
 lambda_eq_f = np.zeros(N+1)           # Equivalent or effective thermal conductivity at faces
@@ -749,11 +963,11 @@ for j in range(0, N):
     rho[j]          = gas.density
 
 # Thermal conductivity
-for i in range(0, N+1):
-    if( x_f[i] >= xstart_reactor and x_f[j] <= L + xstart_reactor ):
-        lambda_eq_f[i] = epsilon*lambda_f + (1.0 - epsilon)*lambda_solid
-    else:
-        lambda_eq_f[i] = lambda_f
+#for i in range(0, N+1):
+#    if( x_f[i] >= xstart_reactor and x_f[i] <= L + xstart_reactor ):
+#        lambda_eq_f[i] = epsilon_f[i]*lambda_f + (1.0 - epsilon_f[i])*lambda_solid
+#    else:
+#        lambda_eq_f[i] = lambda_f
 
 # Initialize Velocity
 # Note: Initializing with constant pore velocity might cause continuity issues 
@@ -769,6 +983,7 @@ u_f[0], u_f[-1] = return_explicit_boundary_conditions(u_c, u_inlet, 'u_c')
 
 # --- Plot Initial State ---
 # Useful to verify ICs before starting time iteration
+Path(output_directory).mkdir(exist_ok=True)
 Path(output_directory + "/Snapshot_plots").mkdir(exist_ok=True)
 plot_results(output_directory, T, p, rho, u_c, Y, tnint=0, fractions='mole', molar_masses=species_mol_weights)
 output_file(output_directory, 0, x_c, u_c, p, T, Y, gas.species_names)
@@ -777,7 +992,7 @@ output_file(output_directory, 0, x_c, u_c, p, T, Y, gas.species_names)
 Re_inlet = u_f[0] * D * rho_inlet / mu_f  # Reynolds at Inlet
 Re_pore = u_f[len(x_c)//2] * Dh * rho[len(x_c)//2] / mu_f   # Reynolds inside porous medium
 
-print(f"Case porosity: {epsilon=:.3f}")
+print(f"Case porosity: {epsilon_scalar=:.3f}")
 print(f"Mass inside reactor: m={(np.sum(rho*dx) * Nchannels * Lc**2):.3e} kg")
 print(f"Inlet Velocity (Pore): {u_f[0]:.4f} m/s, Re: {Re_inlet:.2f}")
 print(f"Interior Velocity: {u_f[len(x_c)//2]:.4f} m/s, Re: {Re_pore:.2f}")
@@ -812,13 +1027,29 @@ rho_fn[0], rho_fn[-1] = return_explicit_boundary_conditions(rhon, rho_inlet, 'rh
 
 # Calculate initial fluxes for thermochemistry diffusion terms 
 # Use of either u_c or u_f here for the input is irrelevant, since only the diffusion fluxes are desired, and these are just given by the same cell-centered fields
-T_f_upwind, T_c_linear  = return_explicit_fluxes(Tn, T_inlet, rhon, rho_inlet, rho_fn, u_fn, u_inlet, u_cn, 'T', x_c, x_f, xend_reactor, dx)
+#T_f_upwind, T_c_linear  = return_explicit_fluxes(Tn, T_inlet, rhon, rho_inlet, rho_fn, u_fn, u_inlet, u_cn, 'T', x_c, x_f, xend_reactor, dx)
 Y_f_upwind = []
 Y_c_linear = []
 for sp in range(0, n_species):
     Y_f_upwind_sp, Y_c_linear_sp = return_explicit_fluxes(Yn[sp], Y_inlet[sp], rhon, rho_inlet, rho_fn, u_fn, u_inlet, u_cn, 'Y', x_c, x_f, xend_reactor, dx)
     Y_f_upwind.append(Y_f_upwind_sp)
     Y_c_linear.append(Y_c_linear_sp)
+
+# Mass fractions at faces
+for sp in range(0, n_species):
+    Y_f[sp][1:-1]           = (Yn[sp][:-1] + Yn[sp][1:])/2.0
+    Y_f[sp][0], Y_f[sp][-1] = return_explicit_boundary_conditions(Yn[sp], Y_inlet[sp], 'Y')
+
+# Diffusion velocity correction at faces
+Vdiffc_f                    = np.zeros(N+1)  # Diffusion velocity correction (at cell faces) [m/s]
+for i in range(1, N):
+    m = i + 1 # Cell index considering ghost cell
+    for sp in range(0, n_species):
+        Vdiffc_f[i] += Dmass[sp]/dx * ( Y_c_linear[sp][m] - Y_c_linear[sp][m-1] )
+# BC implementation for diffusion velocity correction at faces
+for sp in range(0, n_species):
+    Vdiffc_f[0]  += 2.0*Dmass[sp]/dx * ( Y_c_linear[sp][1] - Y_inlet[sp] )
+    Vdiffc_f[-1] += 0.0
 
 # Calculate initial face-velocity field by 1-D divergence condition
 # The face-velocity field will be used to determine advective fluxes
@@ -851,65 +1082,69 @@ for j in range(0, N):
                 sumRR      += Yrr[j][k]
                 # Accumulate Heat Release Rate (HRR) - Update
                 # Enthalpy * Production Rate
-                HRR         = HRR - Yrr[j][k]*( gas.species(k).thermo.h(gas.T)/gas.molecular_weights[k] )
+                #HRR         = HRR - Yrr[j][k]*( gas.species(k).thermo.h(gas.T)/gas.molecular_weights[k] )
         
     # For the reaction rate of the inert species, use the identity, sum(rr)=0
     Yrr[j][inert_ind] = -sumRR
-    HRR               = HRR - Yrr[j][inert_ind]*( gas.species(inert_ind).thermo.h(gas.T)/gas.molecular_weights[inert_ind] )
+    #HRR               = HRR - Yrr[j][inert_ind]*( gas.species(inert_ind).thermo.h(gas.T)/gas.molecular_weights[inert_ind] )
 
     # Net HRR
-    HRR_n[j]          = HRR
-        
+    #HRR_n[j]          = HRR
+
     # Calculate convection coefficient
-    U_transfer        = convection_coefficient(lambda_f, lambda_solid, epsilon, rho[j], rho_solid, cp_f, cp_solid, Dh, D, u_c[j], x_c[j], mu_f, xend_reactor, xstart_reactor)
+    #U_transfer        = convection_coefficient(lambda_f, lambda_solid, epsilon, rho[j], rho_solid, cp_f, cp_solid, Dh, D, u_c[j], x_c[j], mu_f, xend_reactor, xstart_reactor)
 
-    # Temperature-related contributions to divergence
-    # Using index m = j+1 for the diffusion flux
-    m = j+1
-    heat_conduction     = 0.0
-    heat_source         = 0.0
-    heat_convection     = 0.0
-    solid_temp_change   = 0.0
-    temperaturePart     = 0.0
-    if( x_c[j] >= xstart_reactor and x_c[j] <= L + xstart_reactor ):
-        heat_source         = eps_rr * HRR_n[j]
-        heat_conduction     = (1.0/dx) * ( lambda_eq_f[i]*(T_c_linear[m+1] - T_c_linear[m]) / dx - lambda_eq_f[i-1]*(T_c_linear[m] - T_c_linear[m-1])/dx )
-        heat_convection     = 4.0*U_transfer * (T[j] - T_wall) / D
-        # Net Sum of temperature contributions to divergence
-        temperaturePart     = 1.0/(epsilon*rho[j]*cp_f*T[j])*( heat_conduction - heat_convection + heat_source - solid_temp_change )
-    else:
-        heat_source         = HRR_n[j]
-        heat_conduction     = (1.0/dx) * ( lambda_eq_f[i]*(T_c_linear[m+1] - T_c_linear[m]) / dx - lambda_eq_f[i-1]*(T_c_linear[m] - T_c_linear[m-1])/dx )
-        heat_convection     = 4.0*U_transfer * (T[j] - T_wall) / D
-        # Net Sum of temperature contributions to divergence
-        temperaturePart     = 1.0/(rho[j]*cp_f*T[j])*( heat_conduction - heat_convection + heat_source - solid_temp_change )
+    if( not disc_cons_comp ):
+        '''
+        # Temperature-related contributions to divergence
+        # Using index m = j+1 for the diffusion flux
+        m = j+1
+        heat_conduction     = 0.0
+        heat_source         = 0.0
+        heat_convection     = 0.0
+        solid_temp_change   = 0.0
+        temperaturePart     = 0.0
+        if( x_c[j] >= xstart_reactor and x_c[j] <= L + xstart_reactor ):
+            heat_source         = eps_rr * HRR_n[j]
+            heat_conduction     = (1.0/dx) * ( lambda_eq_f[i]*(T_c_linear[m+1] - T_c_linear[m]) / dx - lambda_eq_f[i-1]*(T_c_linear[m] - T_c_linear[m-1])/dx )
+            heat_convection     = 4.0*U_transfer * (T[j] - T_wall) / D
+            # Net Sum of temperature contributions to divergence
+            temperaturePart     = 1.0/(epsilon*rho[j]*cp_f*T[j])*( heat_conduction - heat_convection + heat_source - solid_temp_change )
+        else:
+            heat_source         = HRR_n[j]
+            heat_conduction     = (1.0/dx) * ( lambda_eq_f[i]*(T_c_linear[m+1] - T_c_linear[m]) / dx - lambda_eq_f[i-1]*(T_c_linear[m] - T_c_linear[m-1])/dx )
+            heat_convection     = 4.0*U_transfer * (T[j] - T_wall) / D
+            # Net Sum of temperature contributions to divergence
+            temperaturePart     = 1.0/(rho[j]*cp_f*T[j])*( heat_conduction - heat_convection + heat_source - solid_temp_change )
+        '''
+        # Contribution from Species Diffusion/Reaction to density change
+        innerSum            = 0.0
+        outerDenomSum       = 0.0
+        sum_diff            = 0.0
+        for k in range(0, gas.n_species):
+            if( k != inert_ind ):
+                corr_vcdiff   = (1.0/dx) * ( rho_fn[i] * Y_f[k][i] * Vdiffc_f[i] - rho_fn[i-1] * Y_f[k][i-1] * Vdiffc_f[i-1] )
+                diff_Y        = (1.0/dx) * ( rho_fn[i] * Dmass[k] * (Y_c_linear[k][m+1] - Y_c_linear[k][m])/dx - rho_fn[i-1] * Dmass[k] * (Y_c_linear[k][m] - Y_c_linear[k][m-1])/dx ) - corr_vcdiff
+                sum_diff     += diff_Y
+                innerSum      = innerSum + (diff_Y + Yrr[j][k]*eps_rr/epsilon_scalar) / ( species_mol_weights[k] * rho[j] )
+                outerDenomSum = outerDenomSum + Y[j][k]/( species_mol_weights[k] )
 
-    # Contribution from Species Diffusion/Reaction to density change
-    innerSum            = 0.0
-    outerDenomSum       = 0.0
-    sum_diff            = 0.0
-    for k in range(0, gas.n_species):
-        if( k != inert_ind ):
-            diff_Y        = (Dmass[k]/dx) * ( rho_fn[i] * (Y_c_linear[k][m+1] - Y_c_linear[k][m])/dx - rho_fn[i-1] * (Y_c_linear[k][m] - Y_c_linear[k][m-1])/dx )
-            sum_diff     += diff_Y
-            innerSum      = innerSum + (diff_Y + Yrr[j][k]*eps_rr/epsilon) / ( species_mol_weights[k] * rho[j] )
-            outerDenomSum = outerDenomSum + Y[j][k]/( species_mol_weights[k] )
-
-    # For diffusion term of inert species, use the identity, sum(diffk) = 0
-    diff_Y                = -sum_diff
-    innerSum              = innerSum + (diff_Y + Yrr[j][inert_ind]*eps_rr/epsilon) / ( species_mol_weights[inert_ind] * rho[j] )
-    outerDenomSum         = outerDenomSum + Y[j][inert_ind]/species_mol_weights[inert_ind] 
+        # For diffusion term of inert species, use the identity, sum(diffk) = 0
+        diff_Y                = -sum_diff
+        innerSum              = innerSum + (diff_Y + Yrr[j][inert_ind]*eps_rr/epsilon_scalar) / ( species_mol_weights[inert_ind] * rho[j] )
+        outerDenomSum         = outerDenomSum + Y[j][inert_ind]/species_mol_weights[inert_ind] 
         
-    # Net Sum of species contributions to divergence
-    speciesPart         = innerSum / outerDenomSum
+        # Net Sum of species contributions to divergence
+        speciesPart         = innerSum / outerDenomSum
 
-    # Net divergence at new time-step
-    du_new_dx[j]        = speciesPart #+ temperaturePart
+        # Net divergence at new time-step
+        du_new_dx[j]        = speciesPart #+ temperaturePart
 
 # Set face-velocity field
-for i in range(0, N):
-    j = i     # face i is face to the west of cell-center j
-    u_f[i+1] = u_f[i] + du_new_dx[j]*dx
+if( not disc_cons_comp ):
+    for i in range(0, N):
+        j = i     # face i is face to the west of cell-center j
+        u_f[i+1] = u_f[i] + du_new_dx[j]*dx
 
 # Copy face-velocity field
 u_fn    = np.copy(u_f)
@@ -930,9 +1165,9 @@ while t < t_end:
     
     # --- Determine time-step magnitude for stable explicit advancement --
     #dtCFL_diff_mom   = np.min( dx**2.0/(mu_f/rho[:]) )
-    dtCFL_diff_sp    = np.min( dx**2.0/(Dmass[:] + 1.0E-10) )
-    dtCFL_diff_tempp = np.min( (dx**2.0)*( epsilon*rho[:]*cp_f + (1.0-epsilon)*rho_solid*cp_solid )/( epsilon*lambda_f + (1.0-epsilon)*lambda_solid ) )
-    dtCFL_diff_temp  = np.min( (dx**2.0)*( rho[:]*cp_f )/( lambda_f ) )
+    #dtCFL_diff_sp    = np.min( dx**2.0/(Dmass[:] + 1.0E-10) )
+    #dtCFL_diff_tempp = np.min( (dx**2.0)*( epsilon*rho[:]*cp_f + (1.0-epsilon)*rho_solid*cp_solid )/( epsilon*lambda_f + (1.0-epsilon)*lambda_solid ) )
+    #dtCFL_diff_temp  = np.min( (dx**2.0)*( rho[:]*cp_f )/( lambda_f ) )
     dtCFL_adv        = np.min( dx/np.absolute(u_cn[:]) )
     #dtCFL_Darcy      = np.min( K*rho[:]/(mu_f*np.absolute(u_cn[:])) )
     dtCFL_reaction_k = []
@@ -941,12 +1176,18 @@ while t < t_end:
     dtCFL_reaction_k = np.asarray(dtCFL_reaction_k)
     dtCFL_reaction_k = np.min(dtCFL_reaction_k)
     #dtCFL            = np.asarray([ dtCFL_diff_mom, dtCFL_diff_sp, dtCFL_diff_tempp, dtCFL_diff_temp, dtCFL_adv, dtCFL_Darcy, dtCFL_reaction_k ])
-    dtCFL            = np.asarray([ dtCFL_diff_sp, dtCFL_diff_tempp, dtCFL_diff_temp, dtCFL_adv, dtCFL_reaction_k ])
+    #dtCFL            = np.asarray([ dtCFL_diff_sp, dtCFL_diff_tempp, dtCFL_diff_temp, dtCFL_adv, dtCFL_reaction_k ])
+    dtCFL            = np.asarray([ dtCFL_adv, dtCFL_reaction_k ])
     dt               = np.min(dtCFL)
     dt              *= cfl_factor
-    #if( sw_porous == False ):
-    #    dt          *= 0.25
-
+    
+    # =========================================================================
+    # LOOP 1: Predictor Step (Species, Energy, Intermediate Velocity)
+    # =========================================================================
+    #
+    # Option 1: Explicit Euler method
+    ###########################################################################
+    '''
     # Calculate advective fluxes (with correct face-velocity field)
     # Upwinded Scalars (Y, T)
     T_f_upwind, T_c_linear  = return_explicit_fluxes(Tn, T_inlet, rhon, rho_inlet, rho_fn, u_fn, u_inlet, u_cn, 'T', x_c, x_f, xend_reactor, dx)
@@ -960,9 +1201,6 @@ while t < t_end:
     # Upwinded Momentum Properties
     u_f_upwind, u_c_linear= return_explicit_fluxes(u_cn, u_inlet, rhon, rho_inlet, rho_fn, u_fn, u_inlet, u_cn, 'u_c', x_c, x_f, xend_reactor, dx)
     
-    # =========================================================================
-    # LOOP 1: Predictor Step (Species, Energy, Intermediate Velocity)
-    # =========================================================================
     for j in range(0, N):
         # GRID INDEXING WARNING:
         # j = Cell Center (Scalars: T, p, Y, rho)
@@ -982,7 +1220,8 @@ while t < t_end:
                 # Using index m = j+1 for the diffusion flux here, since it is one more than the cell center index
                 m = j+1
                 advecting_species = rhon[j] * u_cn[j] * ( Y_f_upwind[k][i] - Y_f_upwind[k][i-1] ) / dx
-                diffusing_species = (Dmass[k]/dx) * ( rho_fn[i] * (Y_c_linear[k][m+1] - Y_c_linear[k][m])/dx - rho_fn[i-1] * (Y_c_linear[k][m] - Y_c_linear[k][m-1])/dx )
+                corr_vcdiff       = (1.0/dx) * ( rho_fn[i] * Y_f[k][i] * Vdiffc_f[i] - rho_fn[i-1] * Y_f[k][i-1] * Vdiffc_f[i-1] )
+                diffusing_species = (Dmass[k]/dx) * ( rho_fn[i] * (Y_c_linear[k][m+1] - Y_c_linear[k][m])/dx - rho_fn[i-1] * (Y_c_linear[k][m] - Y_c_linear[k][m-1])/dx ) - corr_vcdiff
                 
                 # Explicit Euler Step
                 Y[j][k] = Yn[k][j] + (dt/rhon[j]) * ( Yrr[j][k]*eps_rr/epsilon - advecting_species + diffusing_species)
@@ -993,7 +1232,7 @@ while t < t_end:
                 sumY += Y[j][k]
             
         Y[j][inert_ind] = 1 - sumY # Enforce sum(Y) = 1 using the inert species (H2O)
-        '''
+        
         # --- A.2 Solve Energy Equation (T) ---
         # Includes porous media terms (solid+fluid conduction, solid heat capacity)
         # Effective Conductivity (Solid + Fluid)
@@ -1025,6 +1264,38 @@ while t < t_end:
             # Denominator represents effective heat capacity (epsilon*rho_fluid + (1-epsilon)*rho_solid)
             T[j]                = Tn[j] + (dt/rhon[j]*cp_f) * (heat_conduction + heat_source - heat_advection - heat_convection)
         '''
+    #
+    # Option 2: Implicit Euler method with frozen RR and corrective diffusion velocity
+    ###########################################################################
+    # A.1 Update Species Mass Fraction
+    for k in range(0, gas.n_species):
+        if( k != inert_ind ):
+            #A_Yk, b_Yk     = sparseMatrixSpecies( disc_cons_comp, rho_fn*u_fn, rho_fn, rhon, u_cn, Yn[k], Yrr.T[k]*eps_rr/epsilon, Dmass[k], Y_f[k], Vdiffc_f, dt, dx, x_c, Y_inlet[k] )
+            A_Yk, b_Yk     = sparseMatrixSpecies( disc_cons_comp, epsilon, epsilon_f, rho_fn*u_fn, rho_fn, rhon, u_cn, Yn[k], Yrr.T[k]*eps_rr, Dmass[k], Y_f[k], Vdiffc_f, dt, dx, x_c, Y_inlet[k] )
+            # Solve linear system of equations
+            Yn[k]          = spsolve(A_Yk, b_Yk)
+
+    for j in range(0, N):
+        # GRID INDEXING WARNING:
+        # j = Cell Center (Scalars: T, p, Y, rho)
+        # i = Face Index (Velocity: u)
+        # In this grid: Face u[i] is the EAST face of Cell center [j]
+        i = j + 1
+
+        # --- A.2 Update Thermochemistry ---
+        sumY      = 0.0
+        for k in range(0, gas.n_species):
+            if( k != inert_ind ):
+                # Explicit Euler Step
+                Y[j][k] = Yn[k][j]
+                    
+                # Physical Constraint: Mass fraction cannot be negative
+                if( Y[j][k] < 0.0 ): 
+                    Y[j][k] = 0.0
+                sumY += Y[j][k]
+
+        Y[j][inert_ind] = 1 - sumY # Enforce sum(Y) = 1 using the inert species (H2O)
+
         # --- A.3 Update Density (EOS) ---
         # Ideal Gas Law based on new T and Y
         rho[j]  = P_0 / (T[j] * R_u * np.sum(Y[j, :]/species_mol_weights))
@@ -1048,7 +1319,7 @@ while t < t_end:
     # Method 2: Implicit Euler advancement
     # A_u * u = Source
     # General structure of the linear solver
-    A_u, b_u   = sparseMatrixMomentum( rho_fn*u_fn, rhon, mu_f, K, u_cn, dt, dx, x_c, xstart_reactor, L + xstart_reactor, u_inlet)
+    A_u, b_u   = sparseMatrixMomentum( disc_cons_comp, epsilon, epsilon_f, rho_fn*u_fn, rhon, mu_f, K, u_cn, dt, dx, x_c, xstart_reactor, L + xstart_reactor, u_inlet)
     # Solve linear system of equations
     u_c        = spsolve(A_u, b_u)
 
@@ -1066,32 +1337,50 @@ while t < t_end:
     u_f[0], u_f[-1] = return_explicit_boundary_conditions(u_c, u_inlet, 'u_c') 
 
     # Calculate predicted velocity gradient (from faces) based on u_f
-    du_pred_dx[:]   = ( u_f[1:] - u_f[0:-1] )/dx
+    if( not disc_cons_comp ):
+        du_pred_dx[:]   = ( u_f[1:] - u_f[0:-1] )/dx
 
     # Reset back-up arrays
     Tn      = np.copy(T)
     Yn      = np.copy(Y.T)
     u_cn    = np.copy(u_c)
-    rho_fn_bckup = np.copy(rho_fn)
 
     # Reset thermochemistry for calculation of updated dudx
     HRR_n        = np.zeros(N)               # Heat Release Rate (stored for pressure step)
     Yrr          = np.zeros((N, n_species))  # Reaction Rates
     # Update Yn with new species values
     Yn           = np.copy(Y.T)
+    # Backup density
+    rho_fn_backup= np.copy(rho_fn)
     # Update density at faces
     rho_fn[1:-1] = (rho[:-1] + rho[1:])/2.0
     rho_fn[0], rho_fn[-1] = return_explicit_boundary_conditions(rho, rho_inlet, 'rho')
 
     # Calculate initial fluxes for thermochemistry diffusion terms 
     # Use of either u_c or u_f here for the input is irrelevant, since only the diffusion fluxes are desired, and these are just given by the same cell-centered fields
-    T_f_upwind, T_c_linear  = return_explicit_fluxes(Tn, T_inlet, rho, rho_inlet, rho_fn, u_fn, u_inlet, u_cn, 'T', x_c, x_f, xend_reactor, dx)
+    #T_f_upwind, T_c_linear  = return_explicit_fluxes(Tn, T_inlet, rho, rho_inlet, rho_fn, u_fn, u_inlet, u_cn, 'T', x_c, x_f, xend_reactor, dx)
     Y_f_upwind = []
     Y_c_linear = []
     for sp in range(0, n_species):
         Y_f_upwind_sp, Y_c_linear_sp = return_explicit_fluxes(Yn[sp], Y_inlet[sp], rho, rho_inlet, rho_fn, u_fn, u_inlet, u_cn, 'Y', x_c, x_f, xend_reactor, dx)
         Y_f_upwind.append(Y_f_upwind_sp)
         Y_c_linear.append(Y_c_linear_sp)
+
+    # Mass fractions at faces
+    for sp in range(0, n_species):
+        Y_f[sp][1:-1]           = (Yn[sp][:-1] + Yn[sp][1:])/2.0
+        Y_f[sp][0], Y_f[sp][-1] = return_explicit_boundary_conditions(Yn[sp], Y_inlet[sp], 'Y')
+
+    # Diffusion velocity correction at faces
+    Vdiffc_f                    = np.zeros(N+1)  # Diffusion velocity correction (at cell faces) [m/s]
+    for i in range(1, N):
+        m = i + 1 # Cell index considering ghost cell
+        for sp in range(0, n_species):
+            Vdiffc_f[i] += Dmass[sp]/dx * ( Y_c_linear[sp][m] - Y_c_linear[sp][m-1] )
+    # BC implementation for diffusion velocity correction at faces
+    for sp in range(0, n_species):
+        Vdiffc_f[0]  += 2.0*Dmass[sp]/dx * ( Y_c_linear[sp][1] - Y_f[sp][0] )
+        Vdiffc_f[-1] += 0.0
 
     # Calculate face-velocity field by 1-D divergence condition
     # The face-velocity field will be used to determine advective fluxes
@@ -1113,7 +1402,7 @@ while t < t_end:
         else:
             rrn       = kinetics_mod3D_for1D.mod_net_rates_of_progress(T[j], P_0, Y[j])   # [kmol m^-3 s^-1]
 
-        HRR       = 0.0
+        #HRR       = 0.0
         sumRR     = 0.0
         if( x_c[j] >= xstart_reactor and x_c[j] <= L + xstart_reactor ):
             for k in range(0, gas.n_species):
@@ -1133,80 +1422,94 @@ while t < t_end:
 
         # Net HRR
         #HRR_n[j]          = HRR
-        '''
-        # Calculate convection coefficient
-        U_transfer        = convection_coefficient(lambda_f, lambda_solid, epsilon, rho[j], rho_solid, cp_f, cp_solid, Dh, D, u_c[j], x_c[j], mu_f, xend_reactor, xstart_reactor)
-
-        # Temperature-related contributions to divergence
-        # Using index m = j+1 for the diffusion flux
-        m = j+1
-        heat_conduction     = 0.0
-        heat_source         = 0.0
-        heat_convection     = 0.0
-        solid_temp_change   = 0.0
-        temperaturePart     = 0.0
-        if( x_c[j] >= xstart_reactor and x_c[j] <= L + xstart_reactor ):
-            heat_source         = eps_rr * HRR_n[j]
-            heat_conduction     = (1.0/dx) * ( lambda_eq_f[i]*(T_c_linear[m+1] - T_c_linear[m]) / dx - lambda_eq_f[i-1]*(T_c_linear[m] - T_c_linear[m-1])/dx )
-            heat_convection     = 4.0*U_transfer * (T[j] - T_wall) / D
-            solid_temp_change   = (1.0 - epsilon) * rho_solid * cp_solid * dTdt[j]
-            # Net Sum of temperature contributions to divergence
-            temperaturePart     = 1.0/(epsilon*rho[j]*cp_f*T[j])*( heat_conduction - heat_convection + heat_source - solid_temp_change )
-        else:
-            heat_source         = HRR_n[j]
-            heat_conduction     = (1.0/dx) * ( lambda_eq_f[i]*(T_c_linear[m+1] - T_c_linear[m]) / dx - lambda_eq_f[i-1]*(T_c_linear[m] - T_c_linear[m-1])/dx )
-            heat_convection     = 4.0*U_transfer * (T[j] - T_wall) / D
-            # Net Sum of temperature contributions to divergence (no solid temperature change)
-            temperaturePart     = 1.0/(rho[j]*cp_f*T[j])*( heat_conduction - heat_convection + heat_source - solid_temp_change )
-        '''
-        # Contribution from Species Diffusion/Reaction to density change
-        innerSum            = 0.0
-        outerDenomSum       = 0.0
-        sum_diff            = 0.0
-        for k in range(0, gas.n_species):
-            if( k != inert_ind ):
-                diff_Y        = (Dmass[k]/dx) * ( rho_fn[i] * (Y_c_linear[k][m+1] - Y_c_linear[k][m])/dx - rho_fn[i-1] * (Y_c_linear[k][m] - Y_c_linear[k][m-1])/dx )
-                sum_diff     += diff_Y
-                innerSum      = innerSum + (diff_Y + Yrr[j][k]*eps_rr/epsilon) / ( species_mol_weights[k] * rho[j] )
-                outerDenomSum = outerDenomSum + Y[j][k]/( species_mol_weights[k] )
-
-        # For diffusion term of inert species, use the identity, sum(diffk) = 0
-        diff_Y                = -sum_diff
-        innerSum              = innerSum + (diff_Y + Yrr[j][inert_ind]*eps_rr/epsilon) / ( species_mol_weights[inert_ind] * rho[j] )
-        outerDenomSum         = outerDenomSum + Y[j][inert_ind]/species_mol_weights[inert_ind] 
         
-        # Net Sum of species contributions to divergence
-        speciesPart         = innerSum / outerDenomSum
+        # Calculate convection coefficient
+        #U_transfer        = convection_coefficient(lambda_f, lambda_solid, epsilon, rho[j], rho_solid, cp_f, cp_solid, Dh, D, u_c[j], x_c[j], mu_f, xend_reactor, xstart_reactor)
 
-        # Net divergence at new time-step
-        du_new_dx[j]        = speciesPart #+ temperaturePart
+        if( not disc_cons_comp ):
+            '''
+            # Temperature-related contributions to divergence
+            # Using index m = j+1 for the diffusion flux
+            m = j+1
+            heat_conduction     = 0.0
+            heat_source         = 0.0
+            heat_convection     = 0.0
+            solid_temp_change   = 0.0
+            temperaturePart     = 0.0
+            if( x_c[j] >= xstart_reactor and x_c[j] <= L + xstart_reactor ):
+                heat_source         = eps_rr * HRR_n[j]
+                heat_conduction     = (1.0/dx) * ( lambda_eq_f[i]*(T_c_linear[m+1] - T_c_linear[m]) / dx - lambda_eq_f[i-1]*(T_c_linear[m] - T_c_linear[m-1])/dx )
+                heat_convection     = 4.0*U_transfer * (T[j] - T_wall) / D
+                solid_temp_change   = (1.0 - epsilon) * rho_solid * cp_solid * dTdt[j]
+                # Net Sum of temperature contributions to divergence
+                temperaturePart     = 1.0/(epsilon*rho[j]*cp_f*T[j])*( heat_conduction - heat_convection + heat_source - solid_temp_change )
+            else:
+                heat_source         = HRR_n[j]
+                heat_conduction     = (1.0/dx) * ( lambda_eq_f[i]*(T_c_linear[m+1] - T_c_linear[m]) / dx - lambda_eq_f[i-1]*(T_c_linear[m] - T_c_linear[m-1])/dx )
+                heat_convection     = 4.0*U_transfer * (T[j] - T_wall) / D
+                # Net Sum of temperature contributions to divergence (no solid temperature change)
+                temperaturePart     = 1.0/(rho[j]*cp_f*T[j])*( heat_conduction - heat_convection + heat_source - solid_temp_change )
+            '''
+            # Contribution from Species Diffusion/Reaction to density change
+            innerSum            = 0.0
+            outerDenomSum       = 0.0
+            sum_diff            = 0.0
+            for k in range(0, gas.n_species):
+                if( k != inert_ind ):
+                    corr_vcdiff   = (1.0/dx) * ( rho_fn[i] * Y_f[k][i] * Vdiffc_f[i] - rho_fn[i-1] * Y_f[k][i-1] * Vdiffc_f[i-1] )
+                    diff_Y        = (Dmass[k]/dx) * ( rho_fn[i] * (Y_c_linear[k][m+1] - Y_c_linear[k][m])/dx - rho_fn[i-1] * (Y_c_linear[k][m] - Y_c_linear[k][m-1])/dx ) - corr_vcdiff
+                    sum_diff     += diff_Y
+                    innerSum      = innerSum + (diff_Y + Yrr[j][k]*eps_rr/epsilon_scalar) / ( species_mol_weights[k] * rho[j] )
+                    outerDenomSum = outerDenomSum + Y[j][k]/( species_mol_weights[k] )
 
-    # Set face-velocity field
-    for i in range(0, N):
-        j = i     # face i is face to the west of cell-center j
-        u_f[i+1] = u_f[i] + du_new_dx[j]*dx
+            # For diffusion term of inert species, use the identity, sum(diffk) = 0
+            diff_Y                = -sum_diff
+            innerSum              = innerSum + (diff_Y + Yrr[j][inert_ind]*eps_rr/epsilon_scalar) / ( species_mol_weights[inert_ind] * rho[j] )
+            outerDenomSum         = outerDenomSum + Y[j][inert_ind]/species_mol_weights[inert_ind] 
+        
+            # Net Sum of species contributions to divergence
+            speciesPart         = innerSum / outerDenomSum
 
-    # Copy face-velocity field
-    u_fn    = np.copy(u_f)
+            # Net divergence at new time-step
+            du_new_dx[j]        = speciesPart #+ temperaturePart
+
+    if( not disc_cons_comp ):
+        # Set face-velocity field
+        for i in range(0, N):
+            j = i     # face i is face to the west of cell-center j
+            u_f[i+1] = u_f[i] + du_new_dx[j]*dx
+
+        # Copy face-velocity field
+        u_fn    = np.copy(u_f)
 
     # --- B.2 Solve Poisson Equation for Pressure ---
     # A_p * p = Source
     # Source is proportional to (Target Divergence - Predictor Divergence)
     # General structure of the linear solver
-    A_p, b_p   = sparseMatrixPoissonPressure(rho_fn_bckup, du_pred_dx, du_new_dx, dt, dx, p_outlet)
+    A_p, b_p   = sparseMatrixPoissonPressure(disc_cons_comp, epsilon, epsilon_f, u_f, rho, rhon, rho_fn_backup, du_pred_dx, du_new_dx, dt, dx, p_outlet)
 
     # Solve linear system of equations
     p          = spsolve(A_p, b_p)
 
+    if( disc_cons_comp ):
+        # Find velocity at face with pressure gradient
+        u_f[0] = u_inlet
+        for i in range(1, N):
+            j = i     # face i is face to the west of cell-center j
+            u_f[i] = u_f[i] * rho_fn_backup[i]/rho_fn[i] - dt/rho_fn[i]*( p[i] - p[i-1] )/dx
+        u_f[-1]= u_f[-1] * rho_fn_backup[-1]/rho_fn[-1] - dt/rho_fn[-1]*( p_outlet - p[-1] )/(dx/2.0)
+
+        # Copy face-velocity field
+        u_fn    = np.copy(u_f)
+
     # --- Correct Velocity ---
-    # Use obtained face-velocity field from gradient condition
-    # u_new = (u_facewest + u_faceeast)/2.0
+    # Use gradient condition (the pressure must enforce the gradient anyway)
     for j in range(0, N):
         # GRID INDEXING WARNING:
         # j = Cell Center
         # j is the cell center to the right of face i
         i = j
-        u_c[j] = ( u_f[i+1] + u_f[i] )/2.0
+        u_c[j] = ( u_fn[i+1] + u_fn[i] )*0.5
 
     # Update copy of u_c
     u_cn    = np.copy(u_c)
